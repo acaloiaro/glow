@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	statusBarHeight = 1
-	lineNumberWidth = 4
+	statusBarHeight    = 1
+	lineNumberWidth    = 4
+	speakerNotesHeight = 6 // notes panel + next preview + timer in viewer mode
 )
 
 var (
@@ -82,6 +83,13 @@ type (
 	reloadMsg          struct{}
 )
 
+// slide is one slide's rendered body and any speaker notes that
+// followed a bare `???` line in the source.
+type slide struct {
+	body  string
+	notes string
+}
+
 type pagerState int
 
 const (
@@ -105,12 +113,17 @@ type pagerModel struct {
 	watcher *fsnotify.Watcher
 
 	// Slide navigation: track slides and current position
-	slides             []string // Each slide's markdown content
-	currentSlide       int      // Current slide index (0-based)
-	slideMode          bool     // Whether we're in slide presentation mode
-	originalContent    string   // Full document content
-	renderedContent    string   // For backwards compatibility
+	slides              []slide // Each slide's body + optional speaker notes
+	currentSlide        int     // Current slide index (0-based)
+	slideMode           bool    // Whether we're in slide presentation mode
+	originalContent     string  // Full document content
+	renderedContent     string  // For backwards compatibility
 	resetScrollPosition bool    // Track if we should reset scroll position on next render
+
+	// Speaker view: at most one of these is non-nil, per config.
+	speakerSrv *speakerServer
+	speakerCli *speakerClient
+	startedAt  time.Time // presenter start time; the viewer inherits from incoming state
 }
 
 func newPagerModel(common *commonModel) pagerModel {
@@ -137,6 +150,10 @@ func (m *pagerModel) setSize(w, h int) {
 			pagerHelpHeight = strings.Count(m.helpView(), "\n")
 		}
 		m.viewport.Height -= (statusBarHeight + pagerHelpHeight)
+	}
+
+	if m.common != nil && m.common.cfg.SpeakerPresenter {
+		m.viewport.Height -= speakerNotesHeight
 	}
 }
 
@@ -191,6 +208,17 @@ func (m *pagerModel) unload() {
 	m.slideMode = false
 	m.currentSlide = 0
 	m.originalContent = ""
+
+	// Tear down speaker-view connections.
+	if m.speakerSrv != nil {
+		_ = m.speakerSrv.Close()
+		m.speakerSrv = nil
+	}
+	if m.speakerCli != nil {
+		_ = m.speakerCli.Close()
+		m.speakerCli = nil
+	}
+	m.startedAt = time.Time{}
 }
 
 func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
@@ -258,15 +286,29 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 				cmds = append(cmds, viewport.Sync(m.viewport))
 			}
 
-		case "n", "right":
+		case "n", "right", keySpace:
+			if m.speakerCli != nil {
+				if err := m.speakerCli.SendAdvance("next"); err != nil {
+					log.Debug("viewer: send advance next failed", "error", err)
+				}
+				break
+			}
 			if cmd := m.nextPage(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+			m.broadcastState()
 
-		case "p", "left":
+		case "p", "left", "backspace":
+			if m.speakerCli != nil {
+				if err := m.speakerCli.SendAdvance("prev"); err != nil {
+					log.Debug("viewer: send advance prev failed", "error", err)
+				}
+				break
+			}
 			if cmd := m.previousPage(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
+			m.broadcastState()
 		}
 
 	// Glow has rendered the content
@@ -312,12 +354,52 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 
 		// Render the current slide if in slide mode, otherwise full content
 		if m.slideMode && len(m.slides) > 0 {
-			return m, renderWithGlamour(m, m.slides[m.currentSlide])
+			return m, renderWithGlamour(m, m.slides[m.currentSlide].body)
 		}
 		return m, renderWithGlamour(m, m.currentDocument.Body)
 
 	case statusMessageTimeoutMsg:
 		m.state = pagerStateBrowse
+
+	case speakerAdvanceInMsg:
+		if m.speakerSrv == nil {
+			break
+		}
+		var navCmd tea.Cmd
+		switch msg.Dir {
+		case "next":
+			navCmd = m.nextPage()
+		case "prev":
+			navCmd = m.previousPage()
+		default:
+			log.Debug("speaker: unknown advance dir dropped", "dir", msg.Dir)
+		}
+		if navCmd != nil {
+			cmds = append(cmds, navCmd)
+		}
+		m.broadcastState()
+		cmds = append(cmds, waitForAdvanceCmd(m.speakerSrv))
+
+	case speakerStateInMsg:
+		if m.speakerCli == nil {
+			break
+		}
+		if msg.Started > 0 && m.startedAt.IsZero() {
+			m.startedAt = time.UnixMilli(msg.Started)
+		}
+		if msg.Index >= 0 && msg.Index < len(m.slides) && msg.Index != m.currentSlide {
+			m.currentSlide = msg.Index
+			m.resetScrollPosition = true
+			cmds = append(cmds, renderWithGlamour(m, m.slides[m.currentSlide].body))
+		}
+		cmds = append(cmds, waitForStateCmd(m.speakerCli))
+
+	case speakerTickMsg:
+		// Ticks re-trigger View() so the viewer's elapsed-time field
+		// refreshes once per second.
+		if m.speakerSrv != nil || m.speakerCli != nil {
+			cmds = append(cmds, speakerTickCmd())
+		}
 	}
 
 	m.viewport, cmd = m.viewport.Update(msg)
@@ -333,11 +415,49 @@ func (m pagerModel) View() string {
 	// Footer
 	m.statusBarView(&b)
 
+	if m.common.cfg.SpeakerPresenter {
+		m.speakerNotesView(&b)
+	}
+
 	if m.showHelp {
 		fmt.Fprint(&b, "\n"+m.helpView())
 	}
 
 	return b.String()
+}
+
+// speakerNotesView appends the presenter-only panel with speaker
+// notes, a preview of the next slide's first line, and the elapsed
+// clock.
+func (m pagerModel) speakerNotesView(b *strings.Builder) {
+	fmt.Fprint(b, "\n")
+	if !m.slideMode || len(m.slides) == 0 {
+		fmt.Fprint(b, "NOTES: (no slides loaded)")
+		return
+	}
+
+	notes := m.slides[m.currentSlide].notes
+	if notes == "" {
+		notes = "(no notes)"
+	}
+
+	nextLine := "(end)"
+	if m.currentSlide+1 < len(m.slides) {
+		if first, _, _ := strings.Cut(m.slides[m.currentSlide+1].body, "\n"); first != "" {
+			nextLine = first
+		}
+	}
+
+	elapsed := "--:--"
+	if !m.startedAt.IsZero() {
+		d := time.Since(m.startedAt)
+		if d < 0 {
+			d = 0
+		}
+		elapsed = fmt.Sprintf("%02d:%02d", int(d.Minutes()), int(d.Seconds())%60)
+	}
+
+	fmt.Fprintf(b, "NOTES: %s\nNEXT:  %s\nTIME:  %s", notes, nextLine, elapsed)
 }
 
 func (m pagerModel) statusBarView(b *strings.Builder) {
@@ -463,67 +583,286 @@ func (m pagerModel) helpView() (s string) {
 	return helpViewStyle(s)
 }
 
-// parseSlides splits the markdown into individual slides based on numbered H1 headers.
-// Each slide contains one H1 header and all content until the next H1 header.
-// Only activates if PresentationMode is enabled in config.
+// parseSlides runs splitSlides against the current document body and
+// flips the model into slide mode when slides came back.
 func (m *pagerModel) parseSlides() {
-	m.slides = []string{}
+	m.slides = nil
 	m.slideMode = false
 
-	// Only parse slides if presentation mode is enabled
 	if !m.common.cfg.PresentationMode {
 		return
 	}
-
 	if m.currentDocument.Body == "" {
 		return
 	}
 
-	lines := strings.Split(m.currentDocument.Body, "\n")
-	var currentSlideLines []string
-	foundNumberedH1 := false
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		// Check if this is a numbered H1 header
-		isNumberedH1 := false
-		if after, ok := strings.CutPrefix(trimmed, "# "); ok {
-			headerText := after
-			headerText = strings.TrimSpace(headerText)
-
-			// Check if it starts with a number
-			if len(headerText) > 0 && headerText[0] >= '0' && headerText[0] <= '9' {
-				isNumberedH1 = true
-				foundNumberedH1 = true
-			}
-		}
-
-		// If we hit a new numbered H1 and we have accumulated content, save the slide
-		if isNumberedH1 && len(currentSlideLines) > 0 {
-			m.slides = append(m.slides, strings.Join(currentSlideLines, "\n"))
-			currentSlideLines = []string{}
-		}
-
-		// Add line to current slide if we're in slide mode
-		if foundNumberedH1 {
-			currentSlideLines = append(currentSlideLines, line)
-		}
-	}
-
-	// Don't forget the last slide
-	if len(currentSlideLines) > 0 {
-		m.slides = append(m.slides, strings.Join(currentSlideLines, "\n"))
-	}
-
+	m.slides = splitSlides(m.currentDocument.Body)
 	if len(m.slides) > 0 {
 		m.slideMode = true
 		m.currentSlide = 0
 		m.originalContent = m.currentDocument.Body
 		log.Info("slide mode enabled", "slides", len(m.slides))
 	} else {
-		log.Debug("no numbered h1 headers found - slide mode disabled")
+		log.Debug("no slide separators found - slide mode disabled")
 	}
+}
+
+// splitSlides breaks a markdown body into slides. A bare `---` line
+// outside a fenced code block switches on thematic-break mode; with no
+// such line, splitSlides falls back to splitting on numbered H1
+// headers (`# 1. Foo`, `# 2. Bar`), discarding any preamble before the
+// first numbered header. Each slide has its speaker notes, introduced
+// by a bare `???` or `Notes:` line, moved into slide.notes.
+func splitSlides(body string) []slide {
+	if body == "" {
+		return nil
+	}
+
+	lines := strings.Split(body, "\n")
+
+	var bodies []string
+	if hasThematicBreak(lines) {
+		bodies = splitOnThematicBreaks(lines)
+	} else {
+		bodies = splitOnNumberedH1(lines)
+	}
+
+	if len(bodies) == 0 {
+		return nil
+	}
+
+	out := make([]slide, 0, len(bodies))
+	for _, b := range bodies {
+		bodyPart, notesPart := extractNotes(b)
+		out = append(out, slide{body: bodyPart, notes: notesPart})
+	}
+	return out
+}
+
+// isFenceLine reports whether a trimmed line opens or closes a fenced
+// code block (``` or ~~~, 3+ chars, optionally with an info string).
+func isFenceLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")
+}
+
+func hasThematicBreak(lines []string) bool {
+	inFence := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isFenceLine(trimmed) {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && trimmed == "---" {
+			return true
+		}
+	}
+	return false
+}
+
+func splitOnThematicBreaks(lines []string) []string {
+	var result []string
+	var cur []string
+	inFence := false
+	flush := func() {
+		joined := joinTrimEmpty(cur)
+		if joined != "" {
+			result = append(result, joined)
+		}
+		cur = nil
+	}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isFenceLine(trimmed) {
+			inFence = !inFence
+			cur = append(cur, line)
+			continue
+		}
+		if !inFence && trimmed == "---" {
+			flush()
+			continue
+		}
+		cur = append(cur, line)
+	}
+	flush()
+	return result
+}
+
+// joinTrimEmpty joins lines with newline, discarding leading and
+// trailing lines whose trimmed content is empty.
+func joinTrimEmpty(lines []string) string {
+	start := 0
+	for start < len(lines) && strings.TrimSpace(lines[start]) == "" {
+		start++
+	}
+	end := len(lines)
+	for end > start && strings.TrimSpace(lines[end-1]) == "" {
+		end--
+	}
+	if start >= end {
+		return ""
+	}
+	return strings.Join(lines[start:end], "\n")
+}
+
+// splitOnNumberedH1 preserves the original presentation-mode behavior:
+// any content before the first `# <digit>` header is discarded, and
+// each subsequent numbered H1 starts a new slide.
+func splitOnNumberedH1(lines []string) []string {
+	var result []string
+	var cur []string
+	foundFirst := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		isNumberedH1 := false
+		if after, ok := strings.CutPrefix(trimmed, "# "); ok {
+			headerText := strings.TrimSpace(after)
+			if len(headerText) > 0 && headerText[0] >= '0' && headerText[0] <= '9' {
+				isNumberedH1 = true
+				foundFirst = true
+			}
+		}
+		if isNumberedH1 && len(cur) > 0 {
+			result = append(result, strings.Join(cur, "\n"))
+			cur = nil
+		}
+		if foundFirst {
+			cur = append(cur, line)
+		}
+	}
+	if len(cur) > 0 {
+		result = append(result, strings.Join(cur, "\n"))
+	}
+	return result
+}
+
+// isNotesMarker recognizes the notes separators. A line whose trimmed
+// content is exactly `???` or exactly `Notes:` starts speaker notes.
+func isNotesMarker(trimmed string) bool {
+	return trimmed == "???" || trimmed == "Notes:"
+}
+
+// extractNotes splits a slide body at the first notes marker that sits
+// outside a fenced code block. The first marker wins, so any later
+// `???` or `Notes:` line is kept verbatim inside the notes.
+func extractNotes(body string) (string, string) {
+	lines := strings.Split(body, "\n")
+	inFence := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if isFenceLine(trimmed) {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && isNotesMarker(trimmed) {
+			bodyOut := strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
+			notesOut := strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+			return bodyOut, notesOut
+		}
+	}
+	return body, ""
+}
+
+// Inbound speaker-view messages route through the pager's existing
+// update loop as tea.Msg values.
+type (
+	speakerAdvanceInMsg advanceMsg
+	speakerStateInMsg   stateMsg
+	speakerTickMsg      struct{}
+)
+
+// currentStateMsg returns a wire frame describing this presenter's
+// current slide index.
+func (m *pagerModel) currentStateMsg() stateMsg {
+	started := m.startedAt.UnixMilli()
+	if m.startedAt.IsZero() {
+		started = 0
+	}
+	return stateMsg{
+		Type:    "state",
+		Index:   m.currentSlide,
+		Total:   len(m.slides),
+		Started: started,
+	}
+}
+
+// broadcastState sends the current slide index to every connected
+// viewer. No-op outside presenter mode.
+func (m *pagerModel) broadcastState() {
+	if m.speakerSrv == nil {
+		return
+	}
+	m.speakerSrv.Broadcast(m.currentStateMsg())
+}
+
+// startSpeakerFromConfig starts the presenter server or viewer client
+// per Config. The returned cmd pumps inbound wire messages and drives
+// the per-second timer tick.
+func (m *pagerModel) startSpeakerFromConfig(filePath string) tea.Cmd {
+	if !m.slideMode {
+		return nil
+	}
+	if !m.common.cfg.SpeakerPresenter && !m.common.cfg.SpeakerViewer {
+		return nil
+	}
+	path := m.common.cfg.SpeakerSocketPath
+	if path == "" {
+		p, err := speakerSocketPath(filePath)
+		if err != nil {
+			log.Error("speaker socket path", "error", err)
+			return nil
+		}
+		path = p
+	}
+	switch {
+	case m.common.cfg.SpeakerPresenter:
+		srv, err := startSpeakerServer(path)
+		if err != nil {
+			log.Error("speaker server start", "error", err)
+			return nil
+		}
+		m.speakerSrv = srv
+		m.startedAt = time.Now()
+		log.Info("speaker presenter listening", "socket", path)
+		m.broadcastState()
+		return tea.Batch(waitForAdvanceCmd(srv), speakerTickCmd())
+	case m.common.cfg.SpeakerViewer:
+		cli, err := dialSpeaker(path)
+		if err != nil {
+			log.Error("speaker viewer dial", "error", err)
+			return nil
+		}
+		m.speakerCli = cli
+		log.Info("speaker viewer connected", "socket", path)
+		return tea.Batch(waitForStateCmd(cli), speakerTickCmd())
+	}
+	return nil
+}
+
+func waitForAdvanceCmd(srv *speakerServer) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-srv.Advances()
+		if !ok {
+			return nil
+		}
+		return speakerAdvanceInMsg(msg)
+	}
+}
+
+func waitForStateCmd(cli *speakerClient) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-cli.States()
+		if !ok {
+			return nil
+		}
+		return speakerStateInMsg(msg)
+	}
+}
+
+func speakerTickCmd() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		return speakerTickMsg{}
+	})
 }
 
 // nextPage navigates to the next slide.
@@ -541,7 +880,7 @@ func (m *pagerModel) nextPage() tea.Cmd {
 		m.currentSlide++
 		m.resetScrollPosition = true
 		log.Debug("navigating to next slide", "slide", m.currentSlide+1, "total", len(m.slides))
-		return renderWithGlamour(*m, m.slides[m.currentSlide])
+		return renderWithGlamour(*m, m.slides[m.currentSlide].body)
 	}
 
 	log.Debug("already at last slide")
@@ -563,7 +902,7 @@ func (m *pagerModel) previousPage() tea.Cmd {
 		m.currentSlide--
 		m.resetScrollPosition = true
 		log.Debug("navigating to previous slide", "slide", m.currentSlide+1, "total", len(m.slides))
-		return renderWithGlamour(*m, m.slides[m.currentSlide])
+		return renderWithGlamour(*m, m.slides[m.currentSlide].body)
 	}
 
 	log.Debug("already at first slide")
